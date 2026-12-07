@@ -1,23 +1,16 @@
 import { computed, effect, inject, Service, signal } from '@angular/core';
 import { AudioTrack } from '../models/audio-track.model';
-import { AuthService } from './auth.service';
-import { firstValueFrom, Subject } from 'rxjs';
+import { AuthAutoRefreshService } from './auth-auto-refresh.service';
+import { Subject } from 'rxjs';
 import { OfflineUrlPipe } from '../pipes/offline-url.pipe';
 
 
-const REFRESH_TOKEN_EVERY_MILLISECONDS = 60000;  // 1 minute
-const COOKIE_MAX_AGE_SECONDS = 1800;             // 30 minutes
-
 @Service()
 export class AudioPlayerService {
-  private authService = inject(AuthService);
+  private authAutoRefreshService = inject(AuthAutoRefreshService);
   private offlineUrlPipe = inject(OfflineUrlPipe);
 
   private audio = new Audio();
-
-  private tokenRefreshInterval: ReturnType<typeof setInterval> | null = null;
-  private isTokenRefreshed = signal(false);
-  private isTokenRefreshing = signal(false);
 
   // Signals for Queue
   queue = signal<AudioTrack[]>([]);
@@ -34,7 +27,7 @@ export class AudioPlayerService {
   isPlaying = signal<boolean>(false);
   isError = signal<boolean>(false);
 
-  isLoading = computed(() => this.isElaborating() || this.isTokenRefreshing());
+  isLoading = computed(() => this.isElaborating() || this.authAutoRefreshService.isRefreshing());
 
   private _errorEvent$ = new Subject<any>();
   public readonly errorEvent$ = this._errorEvent$.asObservable();
@@ -62,7 +55,7 @@ export class AudioPlayerService {
 
   constructor() {
     effect(() => {
-      if (this.authService.isLoggedIn()) {
+      if (this.authAutoRefreshService.isLoggedIn()) {
         this.audio.crossOrigin = 'use-credentials';
       } else {
         this.audio.crossOrigin = 'anonymous';
@@ -70,20 +63,9 @@ export class AudioPlayerService {
       }
     });
 
-    // Proactive token refresh mechanism
-    effect(() => {
-      if (this.currentTrack() && this.authService.isLoggedIn()) {
-        if (this.tokenRefreshInterval) return;
-        this.refreshToken();
-        this.tokenRefreshInterval = setInterval(() => {
-          if (this.tokenRefreshInterval) this.refreshToken();
-        }, REFRESH_TOKEN_EVERY_MILLISECONDS);
-      } else {
-        if (this.tokenRefreshInterval) {
-          clearInterval(this.tokenRefreshInterval);
-          this.tokenRefreshInterval = null;
-        }
-        this.clearToken();
+    effect(onCleanup => {
+      if (this.authAutoRefreshService.isLoggedIn() && this.currentTrack()) {
+        onCleanup(this.authAutoRefreshService.start());
       }
     });
 
@@ -185,42 +167,14 @@ export class AudioPlayerService {
     }
   }
 
-  private async refreshToken() {
-    try {
-      this.isTokenRefreshing.set(true);
-
-      await firstValueFrom(this.authService.refreshTokens());
-      const token = this.authService.getAccessToken();
-      if (token) {
-        document.cookie = `access_token=${token}; path=/; max-age=${COOKIE_MAX_AGE_SECONDS}; SameSite=None; Secure;`;
-      }
-
-      this.isTokenRefreshing.set(false);
-      this.isTokenRefreshed.set(true);
-    } catch (error) {
-      this.isTokenRefreshing.set(false);
-      this.isTokenRefreshed.set(false);
-    }
-  }
-  private clearToken() {
-    this.isTokenRefreshing.set(false);
-    this.isTokenRefreshed.set(false);
-    document.cookie = "access_token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT;";
-  }
-  private async secureToken() {
-    if (!this.isTokenRefreshed()) {
-      await this.refreshToken();
-    }
-  }
-
   // AUDIO
   private async loadAudio(track: AudioTrack, rate: number = 1, time: number = 0, play: boolean = false) {
     let url = track?.audioSrc;
     if (!url) return;
 
     // retry for a secure token if it isn't refreshed
-    if (this.authService.isLoggedIn()) {
-      await this.secureToken();
+    if (this.authAutoRefreshService.isLoggedIn()) {
+      await this.authAutoRefreshService.ensure();
     }
 
     url = this.offlineUrlPipe.transform(url)!;

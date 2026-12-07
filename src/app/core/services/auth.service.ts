@@ -160,10 +160,10 @@ export class AuthService {
         const payload: any = jwtDecode(res.accessToken);
         this.setRole(payload.role);
       }),
-      shareReplay(1),
       finalize(() => {
         this.refreshToken$ = undefined;
-      })
+      }),
+      shareReplay(1)
     );
     return this.refreshToken$;
   }

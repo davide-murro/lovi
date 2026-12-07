@@ -5,7 +5,7 @@ import { Body } from './shared/body/body';
 import { AudioPlayer } from './shared/audio-player/audio-player';
 import { Toaster } from './shared/toaster/toaster';
 import { NavigationEnd, Router, Scroll } from '@angular/router';
-import { filter } from 'rxjs';
+import { filter, firstValueFrom } from 'rxjs';
 import { Dialog } from './shared/dialog/dialog';
 import { DialogService } from './core/services/dialog.service';
 import { ViewportScroller } from '@angular/common';
@@ -89,6 +89,7 @@ export class App {
     window.addEventListener('offline', () => this.toasterService.show($localize`You are Offline. You will be able to see only Offline content.`, { type: 'warning', duration: 5000 }));
   }
 
+  // check cookie
   private checkCookie() {
     // Quick test if browser has cookieEnabled host property
     if (!navigator.cookieEnabled) return false;

@@ -1,38 +1,50 @@
-import { Directive, ElementRef, OnChanges, SimpleChanges, inject, Renderer2, HostListener, input, signal } from '@angular/core';
-import { AuthService } from '../services/auth.service';
-import { firstValueFrom } from 'rxjs';
+import { Directive, ElementRef, OnChanges, OnDestroy, SimpleChanges, inject, Renderer2, HostListener, input, signal } from '@angular/core';
+import { AuthAutoRefreshService } from '../services/auth-auto-refresh.service';
 import { OfflineUrlPipe } from '../pipes/offline-url.pipe';
-import { AuthUrlPipe } from '../pipes/auth-url.pipe';
 
 const EMPTY_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
 @Directive({
   selector: 'img[secureSrc], audio[secureSrc]'
 })
-export class SecureMediaDirective implements OnChanges {
+export class SecureMediaDirective implements OnChanges, OnDestroy {
   secureSrc = input<string | null | undefined>();
   secureOffline = input<boolean>(false);
   secureAuth = input<boolean>(false);
 
   private el = inject(ElementRef);
   private renderer = inject(Renderer2);
-  private authService = inject(AuthService);
-  private authUrlPipe = inject(AuthUrlPipe);
+  private authAutoRefreshService = inject(AuthAutoRefreshService);
   private offlineUrlPipe = inject(OfflineUrlPipe);
 
-  private hasRetried = signal(false);
   private tagName = signal(this.el.nativeElement.tagName.toLowerCase());
 
-  ngOnChanges(changes: SimpleChanges) {
-    if (changes['secureSrc']) {
-      this.hasRetried.set(false);
-      this.clearMedia();
+  private stopAutoRefresh?: () => void;
+  private loadTimeout?: ReturnType<typeof setTimeout>;
 
-      setTimeout(() => this.loadMedia());
+  ngOnChanges(changes: SimpleChanges) {
+    if (changes['secureAuth'] && this.tagName() === 'audio') {
+      if (this.secureAuth()) {
+        this.stopAutoRefresh = this.authAutoRefreshService.start();
+      } else {
+        this.stopAutoRefresh?.();
+        this.stopAutoRefresh = undefined;
+      }
+    }
+
+    if (changes['secureSrc'] || changes['secureAuth'] || changes['secureOffline']) {
+      clearTimeout(this.loadTimeout);
+      this.clearMedia();
+      this.loadTimeout = setTimeout(() => this.loadMedia());
     }
   }
 
-  private loadMedia() {
+  ngOnDestroy(): void {
+    clearTimeout(this.loadTimeout);
+    this.stopAutoRefresh?.();
+  }
+
+  private async loadMedia() {
     // If no src, clear the media and return
     if (!this.secureSrc()) {
       this.clearMedia();
@@ -40,6 +52,7 @@ export class SecureMediaDirective implements OnChanges {
     }
 
     let url = this.secureSrc()!;
+    let crossorigin = "anonymous";
 
     // Direct passthrough for blobs and data uris
     if (url.startsWith('blob:') || url.startsWith('data:')) {
@@ -53,12 +66,13 @@ export class SecureMediaDirective implements OnChanges {
       if (offlineUrl && offlineUrl !== url) {
         url = offlineUrl;
       }
-    } else if (this.secureAuth()) {
-      const authUrl = this.authUrlPipe.transform(url);
-      if (authUrl) {
-        url = authUrl;
-      }
     }
+    if (this.secureAuth()) {
+      crossorigin = 'use-credentials';
+      if (this.authAutoRefreshService.isLoggedIn()) await this.authAutoRefreshService.ensure();
+    }
+
+    this.renderer.setAttribute(this.el.nativeElement, 'crossorigin', crossorigin);
     this.renderer.setAttribute(this.el.nativeElement, 'src', url);
   }
 
@@ -77,37 +91,11 @@ export class SecureMediaDirective implements OnChanges {
 
   @HostListener('canplay', ['$event'])
   onCanplay(event: Event) {
-    this.hasRetried.set(false);
   }
 
   @HostListener('error', ['$event'])
   async onError(event: Event) {
-    if (!this.secureSrc() || this.secureSrc()!.startsWith('blob:') || this.secureSrc()!.startsWith('data:')) {
-      this.clearMedia();
-      return;
-    }
-
-    // Try refreshing the token once
-    if (!this.hasRetried() && this.secureAuth() && this.authService.isLoggedIn()) {
-      this.hasRetried.set(true);
-      const currentTime = this.tagName() === 'audio' ? this.el.nativeElement.currentTime : 0;
-      const currentPaused = this.tagName() === 'audio' ? this.el.nativeElement.paused : false;
-
-      try {
-        await firstValueFrom(this.authService.refreshTokens());
-        // Reloads the URL. The authUrlPipe will pick up the freshly minted token.
-        this.loadMedia();
-
-        if (this.tagName() === 'audio') {
-          this.el.nativeElement.currentTime = currentTime;
-          if (currentPaused) this.el.nativeElement.pause();
-          else this.el.nativeElement.play();
-        }
-        return;
-      } catch (e) { }
-    }
-
-    // Failed after retry or could not try again
+    // set the error src
     this.clearMedia();
   }
 }
