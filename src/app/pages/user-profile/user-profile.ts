@@ -1,4 +1,6 @@
-import { Component, effect, inject, input, signal } from '@angular/core';
+import { Component, effect, inject, signal } from '@angular/core';
+import { toSignal } from '@angular/core/rxjs-interop';
+import { catchError, defer, finalize, of } from 'rxjs';
 import { AuthService } from '../../core/services/auth.service';
 import { FormControl, FormGroup, ReactiveFormsModule, Validators } from '@angular/forms';
 import { Router } from '@angular/router';
@@ -27,10 +29,23 @@ export class UserProfile {
 
   faPen = faPen;
 
-  userProfile = input.required<UserProfileDto>();
-
   logoutLoading = signal(false);
   informationLoading = signal(false);
+  informationError = signal(false);
+  informationData = toSignal(defer(() => {
+    this.informationError.set(false);
+    this.informationLoading.set(true);
+
+    return this.userService.getMe().pipe(
+      catchError(error => {
+        this.informationError.set(true);
+        console.error('userService.getMe', error);
+        return of(null);
+      }),
+      finalize(() => this.informationLoading.set(false))
+    );
+  }));
+
   informationForm = new FormGroup({
     id: new FormControl<string>({ value: '', disabled: true }),
     email: new FormControl<string>({ value: '', disabled: true }),
@@ -40,10 +55,11 @@ export class UserProfile {
 
   constructor() {
     effect(() => {
+      const user = this.informationData();
       this.informationForm.patchValue({
-        id: this.userProfile().id,
-        email: this.userProfile().email!,
-        name: this.userProfile().name
+        id: user?.id ?? '',
+        email: user?.email ?? '',
+        name: user?.name ?? ''
       });
     });
   }
@@ -73,7 +89,7 @@ export class UserProfile {
   }
 
   onSubmitInformation(): void {
-    if (!this.informationForm.valid) return;
+    if (this.informationLoading() || !this.informationForm.valid) return;
 
     const form = this.informationForm.getRawValue();
     let dto: UserProfileDto = {

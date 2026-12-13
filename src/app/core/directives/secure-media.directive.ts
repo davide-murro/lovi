@@ -1,6 +1,6 @@
 import { Directive, ElementRef, OnChanges, OnDestroy, SimpleChanges, inject, Renderer2, HostListener, input, signal } from '@angular/core';
 import { AuthAutoRefreshService } from '../services/auth-auto-refresh.service';
-import { OfflineUrlPipe } from '../pipes/offline-url.pipe';
+import { OfflineService } from '../services/offline.service';
 
 const EMPTY_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
@@ -15,7 +15,8 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
   private el = inject(ElementRef);
   private renderer = inject(Renderer2);
   private authAutoRefreshService = inject(AuthAutoRefreshService);
-  private offlineUrlPipe = inject(OfflineUrlPipe);
+  private offline = inject(OfflineService);
+  private objectUrl?: string;
 
   private tagName = signal(this.el.nativeElement.tagName.toLowerCase());
 
@@ -41,6 +42,7 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
 
   ngOnDestroy(): void {
     clearTimeout(this.loadTimeout);
+    this.clearMedia();
     this.stopAutoRefresh?.();
   }
 
@@ -62,9 +64,11 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
 
     // set the src attribute based on the secureOffline and secureAuth flags
     if (this.secureOffline()) {
-      const offlineUrl = this.offlineUrlPipe.transform(url);
-      if (offlineUrl && offlineUrl !== url) {
-        url = offlineUrl;
+      const blob = await this.offline.asset(url);
+      if (blob) {
+        this.objectUrl = URL.createObjectURL(blob);
+        this.renderer.setAttribute(this.el.nativeElement, 'src', this.objectUrl);
+        return;
       }
     }
     if (this.secureAuth()) {
@@ -77,6 +81,9 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
   }
 
   private clearMedia() {
+    if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+    this.objectUrl = undefined;
+    
     if (this.tagName() === 'img') {
       // Transparent 1x1 pixel gif to clear broken image icons
       this.renderer.setAttribute(

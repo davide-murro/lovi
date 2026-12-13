@@ -2,13 +2,14 @@ import { computed, effect, inject, Service, signal } from '@angular/core';
 import { AudioTrack } from '../models/audio-track.model';
 import { AuthAutoRefreshService } from './auth-auto-refresh.service';
 import { Subject } from 'rxjs';
-import { OfflineUrlPipe } from '../pipes/offline-url.pipe';
+import { OfflineService } from '../services/offline.service';
 
 
 @Service()
 export class AudioPlayerService {
   private authAutoRefreshService = inject(AuthAutoRefreshService);
-  private offlineUrlPipe = inject(OfflineUrlPipe);
+  private offline = inject(OfflineService);
+  private objectUrl?: string;
 
   private audio = new Audio();
 
@@ -172,13 +173,15 @@ export class AudioPlayerService {
     let url = track?.audioSrc;
     if (!url) return;
 
-    // retry for a secure token if it isn't refreshed
-    if (this.authAutoRefreshService.isLoggedIn()) {
-      await this.authAutoRefreshService.ensure();
-    }
+    const blob = await this.offline.asset(url);
 
-    url = this.offlineUrlPipe.transform(url)!;
-    this.audio.src = url;
+    // retry for a secure token if it isn't refreshed and is not offline
+    if (!blob && this.authAutoRefreshService.isLoggedIn()) await this.authAutoRefreshService.ensure();
+
+    if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+    this.objectUrl = blob ? URL.createObjectURL(blob) : undefined;
+    
+    this.audio.src = this.objectUrl ?? url;
     this.audio.load();
     this.audio.playbackRate = rate;
     this.audio.currentTime = time;
@@ -207,6 +210,8 @@ export class AudioPlayerService {
   }
 
   private clearAudio() {
+    if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+    this.objectUrl = undefined;
     this.audio.pause();
     this.audio.removeAttribute('src'); // remove src attribute entirely
     this.audio.load(); // reset the element
@@ -222,7 +227,7 @@ export class AudioPlayerService {
         title: track?.subtitle ? `${track?.title} - ${track?.subtitle}` : track?.title,
         artist: track?.artists?.join(", "),
         artwork: [
-          { src: this.offlineUrlPipe.transform(track?.coverImageSrc)!, sizes: '512x512', type: 'image/png' },
+          { src: track.coverImageSrc!, sizes: '512x512', type: 'image/png' },
         ]
       });
     }

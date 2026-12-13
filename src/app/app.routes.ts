@@ -5,7 +5,6 @@ import { creatorResolver } from "./core/resolvers/creator.resolver";
 import { podcastEpisodeResolver } from "./core/resolvers/podcast-episode.resolver";
 import { podcastResolver } from "./core/resolvers/podcast.resolver";
 import { roleResolver } from "./core/resolvers/role.resolver";
-import { userProfileResolver } from "./core/resolvers/user-profile.resolver";
 import { userResolver } from "./core/resolvers/user.resolver";
 import { Home } from "./pages/home/home";
 
@@ -60,9 +59,6 @@ export const routes: Routes = [
         component: UserProfile,
         title: $localize`LOVI - User Profile`,
         canActivate: [authGuard],
-        resolve: {
-            userProfile: userProfileResolver
-        },
     },
     {
         path: 'books',

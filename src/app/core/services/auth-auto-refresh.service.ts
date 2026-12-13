@@ -1,20 +1,19 @@
 import { effect, inject, Service, signal } from '@angular/core';
 import { catchError, finalize, firstValueFrom, map, Observable, of, shareReplay } from 'rxjs';
 import { AuthService } from './auth.service';
-import { jwtDecode } from 'jwt-decode';
 
-const REFRESH_TOKEN_EVERY_MILLISECONDS = 60_000;  // 6 seconds
+const REFRESH_TOKEN_EVERY_MILLISECONDS = 60_000;  // 60 seconds
 const COOKIE_MAX_AGE_SECONDS = 1_800;             // 30 minutes
 
 @Service()
 export class AuthAutoRefreshService {
-  private readonly authService = inject(AuthService);
-  readonly isLoggedIn = this.authService.isLoggedIn;
+  private authService = inject(AuthService);
 
-  private readonly callers = signal(0);
-
+  private callers = signal(0);
   private pendingRefresh$?: Observable<void>;
   private refreshing = signal(false);
+
+  readonly isLoggedIn = this.authService.isLoggedIn;
   readonly isRefreshing = this.refreshing.asReadonly();
 
   constructor() {
@@ -38,11 +37,6 @@ export class AuthAutoRefreshService {
     if (!token) return false;
 
     try {
-      const { exp } = jwtDecode(token);
-      if (typeof exp !== 'number' || !Number.isFinite(exp) || exp <= Date.now() / 1000) {
-        return false;
-      }
-
       return document.cookie
         .split(';')
         .some(cookie => cookie.trimStart() === `access_token=${token}`);
@@ -55,7 +49,10 @@ export class AuthAutoRefreshService {
       document.cookie = 'access_token=; path=/; max-age=0; SameSite=None; Secure';
     } catch { }
   }
-  private writeCookie(token: string): void {
+  private writeCookie(): void {
+    const token = this.authService.getAccessToken();
+    if (!token) return;
+
     try {
       document.cookie = `access_token=${token}; path=/; max-age=${COOKIE_MAX_AGE_SECONDS}; SameSite=None; Secure`;
     } catch { }
@@ -65,8 +62,8 @@ export class AuthAutoRefreshService {
     if (this.pendingRefresh$) return this.pendingRefresh$;
     this.refreshing.set(true);
     this.pendingRefresh$ = this.authService.refreshTokens().pipe(
-      map(({ accessToken }) => {
-        this.writeCookie(accessToken);
+      map(() => {
+        this.writeCookie();
       }),
       catchError(() => {
         return of(undefined);
@@ -92,8 +89,7 @@ export class AuthAutoRefreshService {
   }
 
   async ensure(): Promise<void> {
-    if (this.pendingRefresh$ || !this.hasValidCookie()) {
-      await firstValueFrom(this.refresh());
-    }
+    if (this.pendingRefresh$ || !this.authService.isAccessTokenValid()) await firstValueFrom(this.refresh());
+    if (!this.hasValidCookie()) this.writeCookie();
   }
 }

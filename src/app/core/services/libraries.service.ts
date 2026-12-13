@@ -1,4 +1,4 @@
-import { effect, inject, Service, Signal, signal, WritableSignal } from '@angular/core';
+import { effect, inject, Service, signal } from '@angular/core';
 import { environment } from '../../../environments/environment';
 import { HttpClient } from '@angular/common/http';
 import { finalize, map, Observable, shareReplay, switchMap, tap } from 'rxjs';
@@ -15,30 +15,23 @@ export class LibrariesService {
   private getMe$?: Observable<LibraryDto[]>;
 
   // myLibrary
-  private _myLibrary: WritableSignal<LibraryDto[] | null> = signal(null);
-  public readonly myLibrary: Signal<LibraryDto[] | null> = this._myLibrary.asReadonly();
+  private readonly _myLibrary = signal<LibraryDto[] | null>(null);
+  public readonly myLibrary = this._myLibrary.asReadonly();
 
-  private _isLoading: WritableSignal<boolean> = signal(false);
-  public readonly isLoading: Signal<boolean> = this._isLoading.asReadonly();
+  private readonly _isLoading = signal(false);
+  public readonly isLoading = this._isLoading.asReadonly();
 
   constructor() {
-    effect(() => {
-      if (this.authService.isLoggedIn() || this.authService.isConnected()) this.loadMyLibrary();
-      else this.removeMyLibrary();
+    effect(onCleanup => {
+      if (!this.authService.authUser()) return;
+      const request = this.getMe().subscribe({ error: () => {} });
+      onCleanup(() => {
+        request.unsubscribe();
+        this.getMe$ = undefined;
+        this._myLibrary.set(null);
+        this._isLoading.set(false);
+      });
     });
-  }
-
-  // Method to fetch data from the API and update the signal
-  private loadMyLibrary() {
-    this.getMe().subscribe();
-  }
-  // Method to set my library
-  private setMyLibrary(data: LibraryDto[]) {
-    this._myLibrary.set(data);
-  }
-  // Method to remove my library when logout
-  private removeMyLibrary() {
-    this._myLibrary.set(null);
   }
 
   // GET my library
@@ -46,16 +39,18 @@ export class LibrariesService {
     if (this.getMe$) return this.getMe$;
 
     this._isLoading.set(true);
-    this.getMe$ = this.http.get<LibraryDto[]>(`${this.apiUrl}/me`).pipe(
-      tap(data => this.setMyLibrary(data)),
-      shareReplay(1),
+    const request: Observable<LibraryDto[]> = this.http.get<LibraryDto[]>(`${this.apiUrl}/me`).pipe(
+      tap(data => this._myLibrary.set(data)),
       finalize(() => {
+        if (this.getMe$ !== request) return;
         this._isLoading.set(false);
         this.getMe$ = undefined;
-      })
+      }),
+      shareReplay(1)
     );
 
-    return this.getMe$;
+    this.getMe$ = request;
+    return request;
   }
 
   // POST create library

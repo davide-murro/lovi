@@ -21,14 +21,15 @@ export class AuthService {
   private apiUrl = environment.apiUrl + '/auth';
   private http = inject(HttpClient);
 
-  private hasSession = signal(this.getLocalStorage('authHasSession') === 'true');
+  private sessionUserId = signal(this.getLocalStorage('authUser'));
   private accessToken = signal<string | null>(null);
   private userRole = signal<string | null>(null);
 
   private refreshToken$?: Observable<TokenDto> | null;
 
-  isLoggedIn = computed(() => !!this.hasSession());
-  isConnected = computed(() => !!this.hasSession() && !!this.accessToken());
+  readonly authUser = this.sessionUserId.asReadonly();
+  isLoggedIn = computed(() => !!this.sessionUserId());
+  isConnected = computed(() => !!this.sessionUserId() && !!this.accessToken());
 
   // local storage
   private getLocalStorage(key: string): string | null {
@@ -73,6 +74,7 @@ export class AuthService {
       tap((tokenDto) => {
         this.setAccessToken(tokenDto.accessToken);
         const payload: any = jwtDecode(tokenDto.accessToken);
+        this.setSessionUser(payload.nameid);
         this.setRole(payload.role);
       })
     );
@@ -91,6 +93,7 @@ export class AuthService {
       tap((tokenDto) => {
         this.setAccessToken(tokenDto.accessToken);
         const payload: any = jwtDecode(tokenDto.accessToken);
+        this.setSessionUser(payload.nameid);
         this.setRole(payload.role);
       })
     );
@@ -98,8 +101,8 @@ export class AuthService {
 
   // LOGOUT
   logout(): void {
-    this.removeLocalStorage('authHasSession');
-    this.hasSession.set(false);
+    this.removeLocalStorage('authUser');
+    this.sessionUserId.set(null);
     this.accessToken.set(null);
     this.userRole.set(null);
   }
@@ -158,6 +161,7 @@ export class AuthService {
       tap(res => {
         this.setAccessToken(res.accessToken);
         const payload: any = jwtDecode(res.accessToken);
+        this.setSessionUser(payload.nameid);
         this.setRole(payload.role);
       }),
       finalize(() => {
@@ -172,8 +176,20 @@ export class AuthService {
   }
   setAccessToken(token: string): void {
     this.accessToken.set(token);
-    this.hasSession.set(true);
-    this.setLocalStorage('authHasSession', 'true');
+  }
+  isAccessTokenValid(): boolean {
+    try {
+      if (!this.accessToken()) return false;
+      
+      const { exp } = jwtDecode(this.accessToken()!);
+      if (typeof exp !== 'number' || !Number.isFinite(exp) || exp <= Date.now() / 1000) {
+        return false;
+      }
+
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // EMAIL
@@ -214,6 +230,15 @@ export class AuthService {
     }
 
     return deviceId;
+  }
+
+  // Session
+  setSessionUser(userId: string): void {
+    this.setLocalStorage('authUser', userId);
+    this.sessionUserId.set(userId);
+  }
+  getSessionUser(): string | null {
+    return this.sessionUserId();
   }
 
   // ROLES

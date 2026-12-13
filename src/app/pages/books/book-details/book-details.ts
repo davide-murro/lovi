@@ -61,7 +61,7 @@ export class BookDetails {
   book = input.required<BookDto>();
 
   isOffline = computed(() => this.offlineService?.isBookDownloaded(this.book().id!) ?? false);
-  isOfflineLoading = computed(() => (this.offlineService?.isBookDownloading(this.book().id!) || this.offlineService?.isBookDeleting(this.book().id!)) ?? false);
+  isOfflineLoading = computed(() => this.offlineService.isBookPending(this.book().id!));
   isInMyLibrary = computed(() => this.librariesService?.myLibrary()?.some(l => l.book?.id === this.book().id));
   isMyLibraryLoading = computed(() => this.librariesService?.isLoading());
 

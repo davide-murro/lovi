@@ -4,6 +4,9 @@
     <div class="section">
         <h3 i18n class="title2 text-center">Information</h3>
 
+        @if (informationError()) {
+        <p i18n class="section text-error">Failed to load user profile.</p>
+        } @else {
         <form [formGroup]="informationForm" (ngSubmit)="onSubmitInformation()" class="flex flex-col items-center gap-4">
             <div class="max-w-full">
                 <label i18n for="email" class="label">Email</label>
@@ -49,6 +52,7 @@
             <button i18n i18n-title type="submit" class="flex-none button button-primary" title="Save changes"
                 [disabled]="!informationForm.valid || !informationForm.dirty || informationLoading()">Save</button>
         </form>
+        }
     </div>
 
     <div class="section">

@@ -857,6 +857,10 @@
         <source>Information</source>
         <target>Informazioni</target>
       </trans-unit>
+      <trans-unit id="8107044250639272765" datatype="html">
+        <source>Failed to load user profile.</source>
+        <target>Impossibile caricare il profilo utente.</target>
+      </trans-unit>
       <trans-unit id="3000005804987112527" datatype="html">
         <source>Change email</source>
         <target>Cambia email</target>

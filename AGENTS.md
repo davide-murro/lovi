@@ -18,7 +18,7 @@ Use Angular i18n (`$localize` in TypeScript, `i18n` in templates) for user-facin
 
 ## Offline Support and PWA
 
-Angular's service worker is enabled for production through `app.config.ts` and `ngsw-config.json`; development disables it in `src/environments/environment.ts`. The manifest and icons are in `public/`. The worker precaches the app shell, lazily caches assets, and caches configured offline API responses for books, episodes, and covers (`isOffline=True`). `OfflineService` downloads selected content and tracks metadata in browser storage. The offline interceptor marks saved requests and can return saved paged catalogs after network errors. Keep these layers aligned when changing offline behavior; not every API response is cached.
+Angular's service worker is enabled for production through `app.config.ts` and `ngsw-config.json`; development disables it in `src/environments/environment.ts`. The manifest and icons are in `public/`. The worker precaches the app shell and lazily caches static assets. OfflineService saves selected catalog records and media in native IndexedDB, scoped to the signed-in account. The offline interceptor handles HttpClient reads, and SecureMediaDirective and AudioPlayerService resolve saved media as blob URLs.
 
 ## Environments
 

@@ -66,7 +66,7 @@ export class PodcastEpisodeDetails {
   episodeNext = computed(() => this.podcast().episodes![this.currentIndex() + 1] ?? null);
 
   isOffline = computed(() => this.offlineService?.isPodcastEpisodeDownloaded(this.podcastEpisode().id!) ?? false);
-  isOfflineLoading = computed(() => (this.offlineService?.isPodcastEpisodeDownloading(this.podcastEpisode().id!) || this.offlineService?.isPodcastEpisodeDeleting(this.podcastEpisode().id!)) ?? false);
+  isOfflineLoading = computed(() => this.offlineService.isEpisodePending(this.podcastEpisode().id!));
   isInMyLibrary = computed(() => this.librariesService?.myLibrary()?.some(l => l.podcast?.id === this.podcast().id && l.podcastEpisode?.id === this.podcastEpisode().id));
   isMyLibraryLoading = computed(() => this.librariesService?.isLoading());
   isCurrentTrack = computed(() => this.audioPlayerService.isCurrentAudioSrc(this.podcastEpisode().audioUrl!));

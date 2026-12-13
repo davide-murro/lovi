@@ -52,7 +52,7 @@ export class PodcastDetails {
   readonly podcast = input.required<PodcastDto>();
 
   isOffline = computed(() => this.offlineService?.isPodcastDownloaded(this.podcast().id!) ?? false);
-  isOfflineLoading = computed(() => (this.offlineService?.isPodcastDownloading(this.podcast().id!) || this.offlineService?.isPodcastDeleting(this.podcast().id!)) ?? false);
+  isOfflineLoading = computed(() => this.offlineService.isPodcastPending(this.podcast().id!));
   isInMyLibrary = computed(() => this.librariesService?.myLibrary()?.some(l => l.podcast?.id === this.podcast().id));
   isMyLibraryLoading = computed(() => this.librariesService?.isLoading());
 

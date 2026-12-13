@@ -1,598 +1,469 @@
-import { effect, inject, signal, computed, Service } from '@angular/core';
-import { firstValueFrom, Subject, takeUntil } from 'rxjs';
+import { computed, effect, inject, Service, signal, WritableSignal } from '@angular/core';
+import { firstValueFrom, Observable } from 'rxjs';
+import { AuthService } from './auth.service';
+import { CreatorDto } from '../models/dtos/creator-dto.model';
 import { BookDto } from '../models/dtos/book-dto.model';
+import { PodcastDto } from '../models/dtos/podcast-dto.model';
 import { PodcastEpisodeDto } from '../models/dtos/podcast-episode-dto.model';
+import { CreatorsService } from './creators.service';
 import { BooksService } from './books.service';
 import { PodcastsService } from './podcasts.service';
-import { AuthService } from './auth.service';
-import { PodcastDto } from '../models/dtos/podcast-dto.model';
-import { CreatorDto } from '../models/dtos/creator-dto.model';
+import { UsersService } from './users.service';
+import { UserProfileDto } from '../models/dtos/user-profile-dto.model';
 
+type Catalog = {
+  books: BookDto[];
+  podcastEpisodes: PodcastEpisodeDto[];
+  podcasts: PodcastDto[];
+  creators: CreatorDto[];
+  users: UserProfileDto[];
+};
+
+type Table = keyof Catalog | 'assets';
+type Row = { table: Table; key: string; value: Catalog[keyof Catalog][number] | Blob };
+
+type OfflineSession = {
+  account: string;
+  connection?: Promise<IDBDatabase>;
+  catalog: WritableSignal<Catalog | null>;
+  pending: WritableSignal<string[]>;
+};
+
+/**
+ * Keep an in-memory catalog for the active account and load media blobs on demand.
+ * Each account has its own IndexedDB database, connection and pending operations.
+ */
 @Service()
 export class OfflineService {
-    private authService = inject(AuthService);
-    private booksService = inject(BooksService);
-    private podcastsService = inject(PodcastsService);
-    //private creatorsService = inject(CreatorsService);
+  private readonly authService = inject(AuthService);
+  private readonly creatorsService = inject(CreatorsService);
+  private readonly booksService = inject(BooksService);
+  private readonly podcastsService = inject(PodcastsService);
+  private readonly usersService = inject(UsersService);
 
-    // Track downloaded items with metadata
-    private offlineBooks = signal<BookDto[]>([]);
-    private offlineEpisodes = signal<PodcastEpisodeDto[]>([]);
-    private offlinePodcasts = signal<PodcastDto[]>([]);
-    private offlineCreators = signal<CreatorDto[]>([]);
+  private readonly catalogTables = ['books', 'podcastEpisodes', 'podcasts', 'creators', 'users'] as const;
+  private readonly tables: Table[] = [...this.catalogTables, 'assets'];
+  // Async operations capture this object and can detect a session change by identity.
+  private readonly session = computed<OfflineSession | null>(() => {
+    const account = this.authService.authUser();
+    if (!account) return null;
+    return { account, catalog: signal<Catalog | null>(null), pending: signal<string[]>([]) };
+  });
+  private readonly catalog = computed(() => this.session()?.catalog() ?? {
+    books: [], podcastEpisodes: [], podcasts: [], creators: [], users: []
+  });
 
-    // Track items being downloaded (priming phase) to allow services to add ?isOffline=true
-    private downloadingBooks = signal<BookDto[]>([]);
-    private downloadingEpisodes = signal<PodcastEpisodeDto[]>([]);
+  public readonly currentUser = computed(() => this.catalog().users.find(user => user.id === this.session()?.account));
+  public readonly books = computed(() => this.catalog().books);
+  public readonly creators = computed(() => this.catalog().creators);
+  public readonly episodes = computed(() => this.catalog().podcastEpisodes);
+  // Rebuild each podcast from saved episodes so partial downloads show only playable items.
+  public readonly podcasts = computed(() => this.catalog().podcasts.map(p => ({
+    ...p, episodes: this.episodes().filter(e => e.podcastId === p.id)
+  })));
 
-    // Track items being deleted (priming phase)
-    private deletingBooks = signal<BookDto[]>([]);
-    private deletingEpisodes = signal<PodcastEpisodeDto[]>([]);
-
-    // Subject to cancel ongoing downloads when user logs out
-    private cancelDownloads$ = new Subject<void>();
-
-    books = computed(() => [...this.downloadingBooks(), ...this.offlineBooks()]);
-    episodes = computed(() => [...this.downloadingEpisodes(), ...this.offlineEpisodes()]);
-    podcasts = computed(() => {
-        const grouped = this.episodes().reduce((acc, ep) => {
-            const pToFind = this.offlinePodcasts().find(p => p.id === ep.podcast?.id)!;
-            const pFound = acc.find(a => a.id === pToFind.id);
-            if (pFound) pFound.episodes!.push(ep);
-            else acc.push({ ...pToFind, episodes: [ep] });
-            return acc;
-        }, [] as PodcastDto[]);
-        return grouped;
+  constructor() {
+    effect(() => {
+      const session = this.session();
+      if (session) void this.refresh(session).catch(() => { });
     });
-    creators = computed(() => {
-        const creators = Array.from(
-            new Map(
-                [
-                    ...this.books().flatMap(b => [...(b.readers ?? []), ...(b.writers ?? [])]),
-                    ...this.episodes().flatMap(ep => ep.voicers ?? [])
-                ].map(c => [c.id, c])
-            ).values()
-        );
-        return creators;
+    // The interceptor saves fresh getMe responses. Cancel an outstanding request
+    // when the session changes and keep the saved profile if the request fails.
+    effect(onCleanup => {
+      if (!this.session()) return;
+      const request = this.usersService.getMe().subscribe({ error: () => {} });
+      onCleanup(() => request.unsubscribe());
     });
+  }
 
-    constructor() {
-        effect(() => {
-            if (this.authService.isLoggedIn()) {
-                this.requestPersistentStorage();
-                this.initializeOfflineData();
-            }
-            else this.clearOfflineData();
-        });
+  private openDatabase(session: OfflineSession) {
+    // Share the pending open across concurrent reads and allow a retry after failure.
+    if (!session.connection) {
+      session.connection = new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('lovi-offline-' + session.account, 2);
+        // Version 2 adds users while preserving downloads from version 1.
+        request.onupgradeneeded = () => {
+          for (const table of this.tables) {
+            if (!request.result.objectStoreNames.contains(table)) request.result.createObjectStore(table);
+          }
+        };
+        request.onsuccess = () => {
+          const db = request.result;
+          // Release the connection when another tab requests a schema upgrade.
+          db.onversionchange = () => db.close();
+          resolve(db);
+        };
+        request.onerror = () => reject(request.error);
+      }).catch(error => {
+        console.error('OfflineService.openDatabase: could not open IndexedDB', error);
+        session.connection = undefined;
+        throw error;
+      });
     }
+    return session.connection;
+  }
 
-    private async requestPersistentStorage() {
+  // Read metadata in one transaction and publish the snapshot after all stores resolve.
+  private async refresh(session: OfflineSession) {
+    const db = await this.openDatabase(session);
+    const tx = db.transaction([...this.catalogTables]);
+    const catalog: Catalog = { books: [], podcastEpisodes: [], podcasts: [], creators: [], users: [] };
+    await Promise.all(this.catalogTables.map(async table => {
+      await new Promise<void>((resolve, reject) => {
+        const request = tx.objectStore(table).getAll();
+        request.onsuccess = () => {
+          catalog[table] = request.result;
+          resolve();
+        };
+        request.onerror = () => {
+          console.error('OfflineService.refresh: could not read table', table, request.error);
+          reject(request.error);
+        };
+      });
+    }));
+    session.catalog.set(catalog);
+  }
+
+  /**
+   * Reject overlapping changes for the same owner in this session. Omitting collect removes
+   * the target. Commit metadata, media and cleanup together before refreshing signals.
+   */
+  private async updateDownload(table: 'books' | 'podcastEpisodes' | 'creators', id: number, owner: string, collect?: () => Promise<Row[]>) {
+    const session = this.session();
+    if (!session) throw new Error('Offline account unavailable');
+    if (session.pending().includes(owner)) throw new Error('Download already in progress');
+    session.pending.update(owners => [...owners, owner]);
+    try {
+      // Ask the browser to protect downloads from eviction. A denial still allows saving.
+      if (collect) void navigator.storage?.persist?.().catch(() => { });
+      // Finish network requests first. IndexedDB can close an idle transaction between awaits.
+      const rows = collect ? await collect() : [];
+
+      const db = await this.openDatabase(session);
+      if (session !== this.session()) throw new Error('Session changed'); 
+
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(this.tables, 'readwrite');
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error ?? new Error('Offline transaction aborted'));
         try {
-            if (navigator.storage && navigator.storage.persist) {
-                const isPersisted = await navigator.storage.persisted();
-                if (!isPersisted) {
-                    await navigator.storage.persist();
-                }
+          // Capture links before replacing or removing a download. Unrelated standalone creators stay saved.
+          const previousCreatorIds = new Set<number>();
+          const remember = (creator: CreatorDto) => {
+            if (creator.id !== undefined) previousCreatorIds.add(creator.id);
+          };
+          if (table !== 'creators') {
+            const previous = tx.objectStore(table).get(String(id));
+            previous.onsuccess = () => {
+              if (table === 'books') {
+                const book: BookDto | undefined = previous.result;
+                book?.readers?.forEach(remember);
+                book?.writers?.forEach(remember);
+              } else {
+                const episode: PodcastEpisodeDto | undefined = previous.result;
+                episode?.voicers?.forEach(remember);
+                episode?.podcast?.voicers?.forEach(remember);
+              }
+            };
+          }
+          for (const row of rows) {
+            if (row.table === 'podcasts') {
+              const previous = tx.objectStore('podcasts').get(row.key);
+              previous.onsuccess = () => (previous.result as PodcastDto | undefined)?.voicers?.forEach(remember);
             }
+          }
+          if (!collect) tx.objectStore(table).delete(String(id));
+          for (const row of rows) tx.objectStore(row.table).put(row.value, row.key);
+
+          // Read the updated catalog in this transaction, then prune unreferenced rows.
+          const books = tx.objectStore('books').getAll();
+          const episodes = tx.objectStore('podcastEpisodes').getAll();
+          const podcasts = tx.objectStore('podcasts').getAll();
+          const creators = tx.objectStore('creators').getAll();
+          const assets = tx.objectStore('assets').getAllKeys();
+          // This request was queued last, so the preceding reads have completed.
+          // Queue cleanup here while the same read/write transaction is still active.
+          assets.onsuccess = () => {
+            const savedBooks: BookDto[] = books.result;
+            const savedEpisodes: PodcastEpisodeDto[] = episodes.result;
+            const podcastIds = new Set(savedEpisodes.map(e => e.podcastId ?? e.podcast?.id));
+            const media = new Set<string>();
+            
+            const keepMedia = (item: BookDto | PodcastEpisodeDto | PodcastDto | CreatorDto) => {
+              if (item.coverImageUrl) media.add(item.coverImageUrl);
+              if (item.coverImagePreviewUrl) media.add(item.coverImagePreviewUrl);
+              if ('audioUrl' in item && item.audioUrl) media.add(item.audioUrl);
+              if ('fileUrl' in item && item.fileUrl) media.add(item.fileUrl);
+            };
+
+            const linkedCreatorIds = new Set<number>();
+            const keepCreator = (creator: CreatorDto) => {
+              if (creator.id !== undefined) linkedCreatorIds.add(creator.id);
+              keepMedia(creator);
+            };
+
+            for (const book of savedBooks) {
+              keepMedia(book);
+              book.readers?.forEach(keepCreator);
+              book.writers?.forEach(keepCreator);
+            }
+            for (const episode of savedEpisodes) {
+              keepMedia(episode);
+              episode.voicers?.forEach(keepCreator);
+              if (episode.podcast) {
+                keepMedia(episode.podcast);
+                episode.podcast.voicers?.forEach(keepCreator);
+              }
+            }
+            for (const podcast of podcasts.result as PodcastDto[]) {
+              if (podcastIds.has(podcast.id)) {
+                keepMedia(podcast);
+                podcast.voicers?.forEach(keepCreator);
+              } else {
+                podcast.voicers?.forEach(remember);
+                tx.objectStore('podcasts').delete(String(podcast.id));
+              }
+            }
+            for (const creator of creators.result as CreatorDto[]) {
+              if (creator.id !== undefined && previousCreatorIds.has(creator.id) && !linkedCreatorIds.has(creator.id)) {
+                tx.objectStore('creators').delete(String(creator.id));
+              } else {
+                keepMedia(creator);
+              }
+            }
+            // Several downloads may share a URL. Remove it only after its last reference is gone.
+            for (const key of assets.result) {
+              if (!media.has(String(key))) tx.objectStore('assets').delete(key);
+            }
+          };
         } catch (error) {
-            console.warn('Unable to request persistent offline storage', error);
+          tx.abort();
+          reject(error);
         }
+      });
+      await this.refresh(session);
+    } finally {
+      session.pending.update(owners => owners.filter(key => key !== owner));
     }
+  }
 
-    private initializeOfflineData() {
-        this.cancelDownloads$.next();
-        this.offlineBooks.set(this.loadFromStorage('offlineBooks'));
-        this.offlineEpisodes.set(this.loadFromStorage('offlinePodcastEpisodes'));
-        this.offlinePodcasts.set(this.loadFromStorage('offlinePodcasts'));
-        this.downloadingBooks.set([]);
-        this.downloadingEpisodes.set([]);
-        this.deletingBooks.set([]);
-        this.deletingEpisodes.set([]);
+  // An HTTP fallback may need the catalog before the initial IndexedDB read finishes.
+  public async ensure() {
+    const session = this.session();
+    if (session && !session.catalog()) await this.refresh(session);
+  }
+
+  // A missing blob, failed read or account switch lets the caller try the network.
+  public async asset(url: string) {
+    const session = this.session();
+    if (!session) return;
+    try {
+      const db = await this.openDatabase(session);
+      const assets = db.transaction('assets').objectStore('assets');
+      const blob = await new Promise<Blob | undefined>((resolve, reject) => {
+        const request = assets.get(url);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      if (session === this.session()) return blob;
+      return undefined;
+    } catch (error) {
+      console.error('OfflineService.asset: could not read saved media', error);
+      // The caller can still load the media from its network URL.
+      return undefined;
     }
+  }
 
-    private clearOfflineData() {
-        this.cancelDownloads$.next();
-        this.offlineBooks.set([]);
-        this.offlineEpisodes.set([]);
-        this.downloadingBooks.set([]);
-        this.downloadingEpisodes.set([]);
-        this.deletingBooks.set([]);
-        this.deletingEpisodes.set([]);
+  // Check the response owner and recheck the session after opening the database.
+  // Publish the profile only after commit to keep the catalog consistent on failure.
+  public async saveCurrentUser(user: UserProfileDto) {
+    const session = this.session();
+    if (!session || user.id !== session.account) return;
+    const db = await this.openDatabase(session);
+    if (session !== this.session()) return;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('users', 'readwrite');
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+      tx.objectStore('users').put(user, user.id);
+    });
+    session.catalog.update(catalog => catalog && { ...catalog, users: [user] });
+  }
+
+  public isCreatorDownloaded(id: number) {
+    return this.creators().some(creator => creator.id === id);
+  }
+  public isBookDownloaded(id: number) {
+    return this.books().some(b => b.id === id);
+  }
+  public isPodcastEpisodeDownloaded(id: number) { 
+    return this.episodes().some(e => e.id === id); 
+  }
+  public isPodcastDownloaded(id: number) { 
+    return this.podcasts().some(p => p.id === id); 
+  }
+
+  public isBookPending(id: number) {
+    return this.session()?.pending().includes('book/' + id) ?? false;
+  }
+  public isPodcastPending(id: number) {
+    return this.session()?.pending().some(owner => owner.startsWith('podcast/' + id + '/')) ?? false;
+  }
+  public isEpisodePending(id: number) {
+    return this.session()?.pending().some(owner =>
+      owner.startsWith('podcast/') && owner.endsWith('/' + id)
+    ) ?? false;
+  }
+  public isCreatorPending(id: number) {
+    return this.session()?.pending().includes('creator/' + id) ?? false;
+  }
+
+  public async downloadCreator(item: CreatorDto) {
+    const id = item.id;
+    if (!id) return;
+    await this.updateDownload('creators', id, 'creator/' + id, async () => {
+      const creator = await firstValueFrom(this.creatorsService.getById(id));
+      const rows: Row[] = [{ table: 'creators', key: String(id), value: creator }];
+      const assets = new Map<string, Observable<Blob>>();
+      if (creator.coverImageUrl) {
+        assets.set(creator.coverImageUrl, this.creatorsService.getCover(id));
+      }
+      if (creator.coverImagePreviewUrl) {
+        assets.set(creator.coverImagePreviewUrl, this.creatorsService.getCover(id, true));
+      }
+      for (const [url, request] of assets) {
+        rows.push({ table: 'assets', key: url, value: await firstValueFrom(request) });
+      }
+      return rows;
+    });
+  }
+  public async downloadBook(item: BookDto) {
+    const id = item.id;
+    if (!id) return;
+    await this.updateDownload('books', id, 'book/' + id, async () => {
+      const book = await firstValueFrom(this.booksService.getById(id));
+      const people = [...(book.readers ?? []), ...(book.writers ?? [])];
+      const creatorIds = new Set(people.map(person => person.id).filter(id => id !== undefined));
+      const creators = await Promise.all(
+        Array.from(creatorIds, creatorId => firstValueFrom(this.creatorsService.getById(creatorId)))
+      );
+      const rows: Row[] = [
+        { table: 'books', key: String(id), value: book },
+        ...creators.map((creator): Row => ({
+          table: 'creators',
+          key: String(creator.id),
+          value: creator
+        }))
+      ];
+      const assets = new Map<string, Observable<Blob>>();
+      if (book.audioUrl) {
+        assets.set(book.audioUrl, this.booksService.getAudio(id));
+      }
+      if (book.fileUrl) {
+        assets.set(book.fileUrl, this.booksService.getFile(id));
+      }
+      if (book.coverImageUrl) {
+        assets.set(book.coverImageUrl, this.booksService.getCover(id));
+      }
+      if (book.coverImagePreviewUrl) {
+        assets.set(book.coverImagePreviewUrl, this.booksService.getCover(id, true));
+      }
+      for (const creator of creators) {
+        if (creator.coverImageUrl) {
+          assets.set(creator.coverImageUrl, this.creatorsService.getCover(creator.id!));
+        }
+        if (creator.coverImagePreviewUrl) {
+          assets.set(creator.coverImagePreviewUrl, this.creatorsService.getCover(creator.id!, true));
+        }
+      }
+      for (const [url, request] of assets) {
+        rows.push({ table: 'assets', key: url, value: await firstValueFrom(request) });
+      }
+      return rows;
+    });
+  }
+  public async downloadPodcastEpisode(item: PodcastEpisodeDto) {
+    const podcastId = item.podcastId ?? item.podcast?.id;
+    const episodeId = item.id;
+    if (!podcastId || !episodeId) return;
+    await this.updateDownload('podcastEpisodes', episodeId, 'podcast/' + podcastId + '/' + episodeId, async () => {
+      const episode = await firstValueFrom(this.podcastsService.getEpisodeById(podcastId, episodeId));
+      const podcast = await firstValueFrom(this.podcastsService.getById(podcastId));
+      const summary = { ...podcast, episodes: undefined };
+      const people = [...(episode.voicers ?? []), ...(podcast.voicers ?? [])];
+      const creatorIds = new Set(people.map(person => person.id).filter(id => id !== undefined));
+      const creators = await Promise.all(
+        Array.from(creatorIds, creatorId => firstValueFrom(this.creatorsService.getById(creatorId)))
+      );
+      const rows: Row[] = [
+        { table: 'podcastEpisodes', key: String(episodeId), value: { ...episode, podcastId, podcast: summary } },
+        { table: 'podcasts', key: String(podcastId), value: summary },
+        ...creators.map((creator): Row => ({
+          table: 'creators',
+          key: String(creator.id),
+          value: creator
+        }))
+      ];
+      const assets = new Map<string, Observable<Blob>>();
+      if (episode.audioUrl) {
+        assets.set(episode.audioUrl, this.podcastsService.getEpisodeAudio(podcastId, episodeId));
+      }
+      if (episode.coverImageUrl) {
+        assets.set(episode.coverImageUrl, this.podcastsService.getEpisodeCover(podcastId, episodeId));
+      }
+      if (episode.coverImagePreviewUrl) {
+        assets.set(episode.coverImagePreviewUrl, this.podcastsService.getEpisodeCover(podcastId, episodeId, true));
+      }
+      if (podcast.coverImageUrl) {
+        assets.set(podcast.coverImageUrl, this.podcastsService.getCover(podcastId));
+      }
+      if (podcast.coverImagePreviewUrl) {
+        assets.set(podcast.coverImagePreviewUrl, this.podcastsService.getCover(podcastId, true));
+      }
+      for (const creator of creators) {
+        if (creator.coverImageUrl) {
+          assets.set(creator.coverImageUrl, this.creatorsService.getCover(creator.id!));
+        }
+        if (creator.coverImagePreviewUrl) {
+          assets.set(creator.coverImagePreviewUrl, this.creatorsService.getCover(creator.id!, true));
+        }
+      }
+      for (const [url, request] of assets) {
+        rows.push({ table: 'assets', key: url, value: await firstValueFrom(request) });
+      }
+      return rows;
+    });
+  }
+  // Commit one episode at a time so a retry can skip completed downloads.
+  public async downloadPodcast(podcast: PodcastDto) {
+    const session = this.session();
+    for (const episode of podcast.episodes ?? []) {
+      if (session !== this.session()) {
+        throw new Error('Session changed');
+      }
+      if (!this.isPodcastEpisodeDownloaded(episode.id!)) {
+        await this.downloadPodcastEpisode({ ...episode, podcastId: podcast.id });
+      }
     }
+  }
 
-    private loadFromStorage(key: string): any[] {
-        try {
-            return JSON.parse(localStorage.getItem(key) || '[]');
-        } catch {
-            return [];
-        }
+  public removeBook(id: number) {
+    return this.updateDownload('books', id, 'book/' + id);
+  }
+  public async removePodcastEpisode(id: number) {
+    const episode = this.episodes().find(e => e.id === id);
+    if (episode?.podcastId) await this.updateDownload('podcastEpisodes', id, 'podcast/' + episode.podcastId + '/' + id);
+  }
+  public async removePodcast(id: number) {
+    const session = this.session();
+    for (const episode of this.episodes().filter(e => e.podcastId === id)) {
+      if (session !== this.session()) {
+        throw new Error('Session changed');
+      }
+      await this.updateDownload('podcastEpisodes', episode.id!, 'podcast/' + id + '/' + episode.id);
     }
-
-    private saveToStorage(key: string, data: any[]): boolean {
-        try {
-            localStorage.setItem(key, JSON.stringify(data));
-            return true;
-        } catch {
-            return false;
-        }
-    }
-
-    private addOfflineToUrl(url: string) {
-        if (!url) return url;
-        if (url.includes('isOffline=')) return url;
-        return url.includes('?') ? `${url}&isOffline=True` : `${url}?isOffline=True`;
-    }
-
-    isUrlDownloaded(url: string): boolean {
-        if (!url) return false;
-
-        if (this.offlineBooks().some(b => {
-            if (this.isBookDeleting(b.id!)) return false;
-            let found = b.dataUrl === url || b.audioUrl === url || b.fileUrl === url || b.coverImageUrl === url || b.coverImagePreviewUrl === url
-            if (b.readers) {
-                for (const r of b.readers) {
-                    found = found || r.dataUrl === url || r.coverImageUrl === url || r.coverImagePreviewUrl === url
-                }
-            }
-            if (b.writers) {
-                for (const w of b.writers) {
-                    found = found || w.dataUrl === url || w.coverImageUrl === url || w.coverImagePreviewUrl === url
-                }
-            }
-            return found;
-        })) {
-            return true;
-        }
-
-        if (this.offlineEpisodes().some(e => {
-            if (this.isPodcastEpisodeDeleting(e.id!)) return false;
-            let found = e.dataUrl === url || e.audioUrl === url || e.coverImageUrl === url || e.coverImagePreviewUrl === url
-            if (e.podcast) {
-                found = found || e.podcast.dataUrl === url || e.podcast.coverImageUrl === url || e.podcast.coverImagePreviewUrl === url
-            }
-            if (e.voicers) {
-                for (const v of e.voicers) {
-                    found = found || v.dataUrl === url || v.coverImageUrl === url || v.coverImagePreviewUrl === url
-                }
-            }
-            return found;
-        })) {
-            return true;
-        }
-
-        return false;
-    }
-
-    isUrlDownloading(url: string): boolean {
-        if (!url) return false;
-
-        if (this.downloadingBooks().some(b => {
-            let found = b.dataUrl === url || b.audioUrl === url || b.fileUrl === url || b.coverImageUrl === url || b.coverImagePreviewUrl === url
-            if (b.readers) {
-                for (const r of b.readers) {
-                    found = found || r.dataUrl === url || r.coverImageUrl === url || r.coverImagePreviewUrl === url
-                }
-            }
-            if (b.writers) {
-                for (const w of b.writers) {
-                    found = found || w.dataUrl === url || w.coverImageUrl === url || w.coverImagePreviewUrl === url
-                }
-            }
-            return found;
-        })) {
-            return true;
-        }
-
-        if (this.downloadingEpisodes().some(e => {
-            let found = e.dataUrl === url || e.audioUrl === url || e.coverImageUrl === url || e.coverImagePreviewUrl === url
-            if (e.podcast) {
-                found = found || e.podcast.dataUrl === url || e.podcast.coverImageUrl === url || e.podcast.coverImagePreviewUrl === url
-            }
-            if (e.voicers) {
-                for (const v of e.voicers) {
-                    found = found || v.dataUrl === url || v.coverImageUrl === url || v.coverImagePreviewUrl === url
-                }
-            }
-            return found;
-        })) {
-            return true;
-        }
-
-        return false;
-    }
-
-    isUrlDeleting(url: string): boolean {
-        if (!url) return false;
-
-        const offlineBooks = this.offlineBooks().filter(b => {
-            let found = b.dataUrl === url || b.audioUrl === url || b.fileUrl === url || b.coverImageUrl === url || b.coverImagePreviewUrl === url
-            if (b.readers) {
-                for (const r of b.readers) {
-                    found = found || r.dataUrl === url || r.coverImageUrl === url || r.coverImagePreviewUrl === url
-                }
-            }
-            if (b.writers) {
-                for (const w of b.writers) {
-                    found = found || w.dataUrl === url || w.coverImageUrl === url || w.coverImagePreviewUrl === url
-                }
-            }
-            return found;
-        });
-        if (offlineBooks.length > 0 && offlineBooks.every(b => this.isBookDeleting(b.id!))) {
-            return true;
-        }
-
-        const offlinePodcastEpisodes = this.offlineEpisodes().filter(e => {
-            let found = e.dataUrl === url || e.audioUrl === url || e.coverImageUrl === url || e.coverImagePreviewUrl === url
-            if (e.podcast) {
-                found = found || e.podcast.dataUrl === url || e.podcast.coverImageUrl === url || e.podcast.coverImagePreviewUrl === url
-            }
-            if (e.voicers) {
-                for (const v of e.voicers) {
-                    found = found || v.dataUrl === url || v.coverImageUrl === url || v.coverImagePreviewUrl === url
-                }
-            }
-            return found;
-        });
-        if (offlinePodcastEpisodes.length > 0 && offlinePodcastEpisodes.every(e => this.isPodcastEpisodeDeleting(e.id!))) {
-            return true;
-        }
-
-        return false;
-    }
-
-    isBookDownloaded(id: number): boolean {
-        if (!id) return false;
-        return this.offlineBooks().some(b => b.id === id) && !this.isBookDeleting(id);
-    }
-
-    isPodcastEpisodeDownloaded(id: number): boolean {
-        if (!id) return false;
-        return this.offlineEpisodes().some(e => e.id === id) && !this.isPodcastEpisodeDeleting(id);
-    }
-
-    isPodcastDownloaded(id: number): boolean {
-        if (!id) return false;
-        // A podcast is "offline" if any of its episodes are offline or being downloaded
-        return this.offlineEpisodes().some(e => e.podcast?.id === id) && !this.isPodcastDeleting(id);
-    }
-
-    isCreatorDownloaded(id: number): boolean {
-        if (!id) return false;
-        // A creator is "offline" if they are part of any offline book or episode
-        return (this.offlineBooks().some(b => (b.readers?.some(r => r.id === id) || b.writers?.some(w => w.id === id))) ||
-            this.offlineEpisodes().some(e => e.voicers?.some(v => v.id === id))) &&
-            !this.isCreatorDeleting(id);
-    }
-
-    isBookDownloading(id: number): boolean {
-        if (!id) return false;
-        return this.downloadingBooks().some(b => b.id === id);
-    }
-
-    isPodcastEpisodeDownloading(id: number): boolean {
-        if (!id) return false;
-        return this.downloadingEpisodes().some(e => e.id === id);
-    }
-
-    isPodcastDownloading(id: number): boolean {
-        if (!id) return false;
-        return this.downloadingEpisodes().some(e => e.podcast?.id === id);
-    }
-
-    isCreatorDownloading(id: number): boolean {
-        if (!id) return false;
-        return this.downloadingEpisodes().some(e => e.voicers?.some(v => v.id === id)) ||
-            this.downloadingBooks().some(b => (b.readers?.some(r => r.id === id) || b.writers?.some(w => w.id === id)));
-    }
-
-    isBookDeleting(id: number): boolean {
-        if (!id) return false;
-        return this.deletingBooks().some(b => b.id === id);
-    }
-
-    isPodcastEpisodeDeleting(id: number): boolean {
-        if (!id) return false;
-        return this.deletingEpisodes().some(e => e.id === id);
-    }
-
-    isPodcastDeleting(id: number): boolean {
-        if (!id) return false;
-        const offlinePodcastEpisodes = this.offlineEpisodes().filter(e => e.podcast?.id === id);
-        return offlinePodcastEpisodes.length > 0 && offlinePodcastEpisodes.every(e => this.isPodcastEpisodeDeleting(e.id!));
-    }
-
-    isCreatorDeleting(id: number): boolean {
-        if (!id) return false;
-        const offlinePodcastEpisodes = this.offlineEpisodes().filter(e => e.voicers?.some(v => v.id === id));
-        const offlineBooks = this.offlineBooks().filter(b => (b.readers?.some(r => r.id === id) || b.writers?.some(w => w.id === id)));
-        return offlinePodcastEpisodes.length > 0 && offlinePodcastEpisodes.every(e => this.isPodcastEpisodeDeleting(e.id!)) ||
-            offlineBooks.length > 0 && offlineBooks.every(b => this.isBookDeleting(b.id!));
-    }
-
-    async downloadBook(book: BookDto) {
-        if (!book.id) return;
-
-        if (this.isBookDownloaded(book.id!)) {
-            throw new Error(`${book.name} is already Offline`);
-        }
-        if (this.isBookDownloading(book.id!)) {
-            throw new Error(`${book.name} is already downloading`);
-        }
-        if (this.isBookDeleting(book.id!)) {
-            throw new Error(`${book.name} is already deleting`);
-        }
-
-        try {
-            // 1. start tracking download book            
-            //const readersToDownload = book.readers?.filter(r => r.id && !this.isCreatorDownloading(r.id) && !this.isCreatorDownloaded(r.id)) ?? [];
-            //const writersToDownload = book.writers?.filter(w => w.id && !this.isCreatorDownloading(w.id) && !this.isCreatorDownloaded(w.id)) ?? [];
-            this.downloadingBooks.update(set => [...set, book]);
-
-            // 2. Fetch resources via services (priming the NGSW cache)
-            const offlineBook = await firstValueFrom(this.booksService.getById(book.id!).pipe(takeUntil(this.cancelDownloads$)));
-            if (book.audioUrl) await firstValueFrom(this.booksService.getAudio(book.id!).pipe(takeUntil(this.cancelDownloads$)));
-            if (book.fileUrl) await firstValueFrom(this.booksService.getFile(book.id!).pipe(takeUntil(this.cancelDownloads$)));
-            if (book.coverImageUrl) await firstValueFrom(this.booksService.getCover(book.id!, false).pipe(takeUntil(this.cancelDownloads$)));
-            if (book.coverImagePreviewUrl) await firstValueFrom(this.booksService.getCover(book.id!, true).pipe(takeUntil(this.cancelDownloads$)));
-
-            // 3. Update signal and localStorage
-            this.downloadingBooks.update(set => set.filter(b => b.id !== book.id));
-            this.offlineBooks.update(list => {
-                const newList = [...list, offlineBook];
-                if (!this.saveToStorage('offlineBooks', newList)) {
-                    throw new Error('Error saving book to storage.');
-                }
-                return newList;
-            });
-        } catch (error: any) {
-            this.downloadingBooks.update(set => set.filter(b => b.id !== book.id));
-            throw error;
-        }
-    }
-
-    async downloadPodcast(podcast: PodcastDto) {
-        if (!podcast.id || !podcast.episodes) return;
-
-        if (this.isPodcastDownloaded(podcast.id!)) {
-            throw new Error(`${podcast.name} is already Offline`);
-        }
-        if (this.isPodcastDownloading(podcast.id!)) {
-            throw new Error(`${podcast.name} is already downloading`);
-        }
-        if (this.isPodcastDeleting(podcast.id!)) {
-            throw new Error(`${podcast.name} is already deleting`);
-        }
-
-        for (const episode of podcast.episodes) {
-            if (this.isPodcastEpisodeDownloaded(episode.id!)) continue;
-            if (this.isPodcastEpisodeDownloading(episode.id!)) continue;
-
-            episode.podcast = podcast;
-            await this.downloadPodcastEpisode(episode);
-        }
-    }
-
-    async downloadPodcastEpisode(episode: PodcastEpisodeDto) {
-        if (!episode.id || !episode.podcast?.id) return;
-
-        if (this.isPodcastEpisodeDownloaded(episode.id!)) {
-            throw new Error(`${episode.name} is already Offline`);
-        }
-        if (this.isPodcastEpisodeDownloading(episode.id!)) {
-            throw new Error(`${episode.name} is already downloading`);
-        }
-        if (this.isPodcastEpisodeDeleting(episode.id!)) {
-            throw new Error(`${episode.name} is already deleting`);
-        }
-
-        try {
-            // 1. Start tracking download episode
-            let podcastToDownload = episode.podcast?.id && !this.isPodcastDownloading(episode.podcast.id) && !this.isPodcastDownloaded(episode.podcast.id) ? episode.podcast : null;
-            //const voicersToDownload = episode.voicers?.filter(v => v.id && !this.isCreatorDownloading(v.id) && !this.isCreatorDownloaded(v.id)) ?? [];
-            this.downloadingEpisodes.update(set => [...set, episode]);
-
-            // 2. Fetch resources via services (priming the NGSW cache)
-            const offlineEpisode = await firstValueFrom(this.podcastsService.getEpisodeById(episode.podcast!.id!, episode.id!).pipe(takeUntil(this.cancelDownloads$)));
-            if (episode.audioUrl) await firstValueFrom(this.podcastsService.getEpisodeAudio(episode.podcast!.id!, episode.id!).pipe(takeUntil(this.cancelDownloads$)));
-            if (episode.coverImageUrl) await firstValueFrom(this.podcastsService.getEpisodeCover(episode.podcast!.id!, episode.id!, false).pipe(takeUntil(this.cancelDownloads$)));
-            if (episode.coverImagePreviewUrl) await firstValueFrom(this.podcastsService.getEpisodeCover(episode.podcast!.id!, episode.id!, true).pipe(takeUntil(this.cancelDownloads$)));
-
-            // 3. Download podcast
-            if (podcastToDownload) {
-                podcastToDownload = await firstValueFrom(this.podcastsService.getById(podcastToDownload!.id!).pipe(takeUntil(this.cancelDownloads$)));
-                if (podcastToDownload?.coverImageUrl) await firstValueFrom(this.podcastsService.getCover(podcastToDownload!.id!, true).pipe(takeUntil(this.cancelDownloads$)));
-                if (podcastToDownload?.coverImagePreviewUrl) await firstValueFrom(this.podcastsService.getCover(podcastToDownload!.id!, false).pipe(takeUntil(this.cancelDownloads$)));
-            }
-
-            // 4. Download voicers
-            /*if (voicersToDownload?.length > 0) {
-                for (const voicer of voicersToDownload) {
-                    await firstValueFrom(this.creatorsService.getById(voicer.id!));
-                    if (voicer.coverImageUrl) await firstValueFrom(this.creatorsService.getCover(voicer.id!, true));
-                    if (voicer.coverImagePreviewUrl) await firstValueFrom(this.creatorsService.getCover(voicer.id!, false));
-                }
-            }*/
-
-            // 5. Update signal and localStorage
-            this.downloadingEpisodes.update(set => set.filter(e => e.id !== episode.id));
-            this.offlineEpisodes.update(list => {
-                const newList = [...list, offlineEpisode];
-                if (!this.saveToStorage('offlinePodcastEpisodes', newList)) {
-                    throw new Error('Error saving episode to storage.');
-                }
-                return newList;
-            });
-            if (podcastToDownload) {
-                this.offlinePodcasts.update(list => {
-                    const newList = [...list, podcastToDownload];
-                    if (!this.saveToStorage('offlinePodcasts', newList)) {
-                        throw new Error('Error saving podcast to storage.');
-                    }
-                    return newList;
-                });
-            }
-        } catch (error: any) {
-            this.downloadingEpisodes.update(set => set.filter(e => e.id !== episode.id));
-            throw error;
-        }
-    }
-
-    async removeBook(id: number) {
-        if (!id) return;
-
-        // 1. Find the stored offline version to get the correct URLs (with isOffline=True)
-        const storedItem = this.offlineBooks().find(b => b.id === id);
-        if (!storedItem) {
-            throw new Error(`Book ${id} not found in Offline storage`);
-        }
-        if (!this.isBookDownloaded(id)) {
-            throw new Error(`${storedItem.name} is not Offline`);
-        }
-        if (this.isBookDownloading(id)) {
-            throw new Error(`${storedItem.name} is downloading`);
-        }
-        if (this.isBookDeleting(id)) {
-            throw new Error(`${storedItem.name} is deleting`);
-        }
-
-        try {
-            // 2. Mark as deleting (for UI feedback)
-            this.deletingBooks.update(set => [...set, storedItem]);
-
-            // 3. Determine URLs to remove from cache
-            const urlsToRemove = [];
-            if (storedItem.dataUrl) urlsToRemove.push(storedItem.dataUrl);
-            if (storedItem.audioUrl) urlsToRemove.push(storedItem.audioUrl);
-            if (storedItem.fileUrl) urlsToRemove.push(storedItem.fileUrl);
-            if (storedItem.coverImageUrl) urlsToRemove.push(storedItem.coverImageUrl);
-            if (storedItem.coverImagePreviewUrl) urlsToRemove.push(storedItem.coverImagePreviewUrl);
-
-            // Check if readers are still needed
-            /*if (storedItem.readers) {
-                for (const reader of storedItem.readers) {
-                    if (reader.id && !this.isCreatorDownloaded(reader.id!)) {
-                        if (reader.dataUrl) urlsToRemove.push(reader.dataUrl);
-                        if (reader.coverImageUrl) urlsToRemove.push(reader.coverImageUrl);
-                        if (reader.coverImagePreviewUrl) urlsToRemove.push(reader.coverImagePreviewUrl);
-                    }
-                }
-            }*/
-
-            // 4. Clear from NGSW cache
-            const cacheNames = await caches.keys();
-            for (const name of cacheNames) {
-                if (name.includes('api-offline-')) {
-                    const cache = await caches.open(name);
-                    for (const url of urlsToRemove) {
-                        const urlWithOfflineTo = this.addOfflineToUrl(url);
-                        await cache.delete(urlWithOfflineTo);
-                    }
-                }
-            }
-
-            // 5. Update signal and localStorage (only at the end, after successful cache removal)
-            this.deletingBooks.update(set => set.filter(b => b.id !== storedItem.id));
-            this.offlineBooks.update(list => {
-                const newList = list.filter(b => b.id !== storedItem.id);
-                this.saveToStorage('offlineBooks', newList);
-                return newList;
-            });
-        } catch (error: any) {
-            this.deletingBooks.update(set => set.filter(b => b.id !== storedItem.id));
-            throw new Error(error);
-        }
-    }
-
-    async removePodcast(id: number) {
-        if (!id) return;
-
-        const episodes = this.offlineEpisodes().filter(e => e.podcast?.id === id);
-        for (const episode of episodes) {
-            if (this.isPodcastEpisodeDownloaded(episode.id!)) {
-                await this.removePodcastEpisode(episode.id!);
-            }
-        }
-    }
-
-    async removePodcastEpisode(id: number) {
-        if (!id) return;
-
-        // 1. Find the stored offline version to get the correct URLs (with isOffline=True)
-        const storedItem = this.offlineEpisodes().find(e => e.id === id);
-        if (!storedItem) {
-            throw new Error(`Episode ${id} not found in Offline storage`);
-        }
-        if (!this.isPodcastEpisodeDownloaded(id)) {
-            throw new Error(`${storedItem.name} is not Offline`);
-        }
-        if (this.isPodcastEpisodeDownloading(id)) {
-            throw new Error(`${storedItem.name} is downloading`);
-        }
-        if (this.isPodcastEpisodeDeleting(id)) {
-            throw new Error(`${storedItem.name} is already deleting`);
-        }
-
-        try {
-            // 2. Mark as deleting (for UI feedback)
-            this.deletingEpisodes.update(set => [...set, storedItem]);
-
-            // 3. Determine URLs to remove from cache using the storedItem (which has isOffline=True)
-            const urlsToRemove: string[] = [];
-            const isPodcastToRemove = storedItem.podcast?.id && !this.isPodcastDownloaded(storedItem.podcast.id!)
-
-            if (storedItem.dataUrl) urlsToRemove.push(storedItem.dataUrl);
-            if (storedItem.audioUrl) urlsToRemove.push(storedItem.audioUrl);
-            if (storedItem.coverImageUrl) urlsToRemove.push(storedItem.coverImageUrl);
-            if (storedItem.coverImagePreviewUrl) urlsToRemove.push(storedItem.coverImagePreviewUrl);
-
-            // Check if podcast is still needed
-            if (isPodcastToRemove) {
-                if (storedItem.podcast?.dataUrl) urlsToRemove.push(storedItem.podcast.dataUrl);
-                if (storedItem.podcast?.coverImageUrl) urlsToRemove.push(storedItem.podcast.coverImageUrl);
-                if (storedItem.podcast?.coverImagePreviewUrl) urlsToRemove.push(storedItem.podcast.coverImagePreviewUrl);
-            }
-
-            // Check if voicers are still needed
-            /*if (storedItem.voicers) {
-                for (const voicer of storedItem.voicers) {
-                    if (voicer.id && !this.isCreatorDownloaded(voicer.id!)) {
-                        if (voicer.dataUrl) urlsToRemove.push(voicer.dataUrl);
-                        if (voicer.coverImageUrl) urlsToRemove.push(voicer.coverImageUrl);
-                        if (voicer.coverImagePreviewUrl) urlsToRemove.push(voicer.coverImagePreviewUrl);
-                    }
-                }
-            }*/
-
-            // 4. Clear from NGSW cache
-            const cacheNames = await caches.keys();
-            for (const name of cacheNames) {
-                if (name.includes('api-offline-')) {
-                    const cache = await caches.open(name);
-                    for (const url of urlsToRemove) {
-                        const urlWithOfflineTo = this.addOfflineToUrl(url);
-                        await cache.delete(urlWithOfflineTo);
-                    }
-                }
-            }
-
-            // 5. Update signal and localStorage
-            this.deletingEpisodes.update(set => set.filter(e => e.id !== storedItem.id));
-            this.offlineEpisodes.update(list => {
-                const newList = list.filter(e => e.id !== storedItem.id);
-                this.saveToStorage('offlinePodcastEpisodes', newList);
-                return newList;
-            });
-            if (isPodcastToRemove) {
-                this.offlinePodcasts.update(list => {
-                    const newList = list.filter(p => p.id !== storedItem.podcast?.id);
-                    this.saveToStorage('offlinePodcasts', newList);
-                    return newList;
-                });
-            }
-        } catch (error: any) {
-            this.deletingEpisodes.update(set => set.filter(e => e.id !== storedItem.id));
-            throw new Error(error);
-        }
-    }
+  }
+  public removeCreator(id: number) {
+    return this.updateDownload('creators', id, 'creator/' + id);
+  }
 }

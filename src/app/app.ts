@@ -5,7 +5,7 @@ import { Body } from './shared/body/body';
 import { AudioPlayer } from './shared/audio-player/audio-player';
 import { Toaster } from './shared/toaster/toaster';
 import { NavigationEnd, Router, Scroll } from '@angular/router';
-import { filter, firstValueFrom } from 'rxjs';
+import { filter } from 'rxjs';
 import { Dialog } from './shared/dialog/dialog';
 import { DialogService } from './core/services/dialog.service';
 import { ViewportScroller } from '@angular/common';
