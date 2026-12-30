@@ -1,9 +1,7 @@
 import { effect, inject, Service, signal } from '@angular/core';
 import { catchError, finalize, firstValueFrom, map, Observable, of, shareReplay } from 'rxjs';
 import { AuthService } from './auth.service';
-
-const REFRESH_TOKEN_EVERY_MILLISECONDS = 60_000;  // 60 seconds
-const COOKIE_MAX_AGE_SECONDS = 1_800;             // 30 minutes
+import { environment } from '../../../environments/environment';
 
 @Service()
 export class AuthAutoRefreshService {
@@ -27,7 +25,7 @@ export class AuthAutoRefreshService {
         return;
       }
 
-      const interval = setInterval(() => this.refresh().subscribe(), REFRESH_TOKEN_EVERY_MILLISECONDS);
+      const interval = setInterval(() => this.refresh().subscribe(), environment.cookieRefreshTokenEveryMilliseconds);
       onCleanup(() => clearInterval(interval));
     });
   }
@@ -46,7 +44,7 @@ export class AuthAutoRefreshService {
   }
   private clearCookie(): void {
     try {
-      document.cookie = 'access_token=; path=/; max-age=0; SameSite=None; Secure';
+      document.cookie = `access_token=; path=/; max-age=0; SameSite=${environment.cookieSameSite}; Secure`;
     } catch { }
   }
   private writeCookie(): void {
@@ -54,7 +52,7 @@ export class AuthAutoRefreshService {
     if (!token) return;
 
     try {
-      document.cookie = `access_token=${token}; path=/; max-age=${COOKIE_MAX_AGE_SECONDS}; SameSite=None; Secure`;
+      document.cookie = `access_token=${token}; path=/; max-age=${environment.cookieMaxAgeSeconds}; SameSite=${environment.cookieSameSite}; Secure`;
     } catch { }
   }
 

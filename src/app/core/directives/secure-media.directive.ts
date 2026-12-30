@@ -2,10 +2,13 @@ import { Directive, ElementRef, OnChanges, OnDestroy, SimpleChanges, inject, Ren
 import { AuthAutoRefreshService } from '../services/auth-auto-refresh.service';
 import { OfflineService } from '../services/offline.service';
 
-const EMPTY_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
-
 @Directive({
-  selector: 'img[secureSrc], audio[secureSrc]'
+  selector: 'img[secureSrc], audio[secureSrc]',
+  host: {
+    '[class]': "tagName()",
+    '[class.loading]': 'isLoading()',
+    '[class.error]': "isError()",
+  },
 })
 export class SecureMediaDirective implements OnChanges, OnDestroy {
   secureSrc = input<string | null | undefined>();
@@ -16,12 +19,14 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
   private renderer = inject(Renderer2);
   private authAutoRefreshService = inject(AuthAutoRefreshService);
   private offline = inject(OfflineService);
+
+  private readonly tagName = signal(this.el.nativeElement.tagName?.toLowerCase());
+  private readonly isLoading = signal(false);
+  private readonly isError = signal(false);
+
   private objectUrl?: string;
-
-  private tagName = signal(this.el.nativeElement.tagName.toLowerCase());
-
+  private loadId = 0;
   private stopAutoRefresh?: () => void;
-  private loadTimeout?: ReturnType<typeof setTimeout>;
 
   ngOnChanges(changes: SimpleChanges) {
     if (changes['secureAuth'] && this.tagName() === 'audio') {
@@ -34,27 +39,26 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
     }
 
     if (changes['secureSrc'] || changes['secureAuth'] || changes['secureOffline']) {
-      clearTimeout(this.loadTimeout);
       this.clearMedia();
-      this.loadTimeout = setTimeout(() => this.loadMedia());
+      this.loadMedia();
     }
   }
 
   ngOnDestroy(): void {
-    clearTimeout(this.loadTimeout);
+    this.loadId++;
     this.clearMedia();
     this.stopAutoRefresh?.();
   }
 
   private async loadMedia() {
-    // If no src, clear the media and return
-    if (!this.secureSrc()) {
-      this.clearMedia();
-      return;
-    }
+    const id = ++this.loadId;
+    const url = this.secureSrc();
+    if (!url) return;
 
-    let url = this.secureSrc()!;
-    let crossorigin = "anonymous";
+    let crossorigin = 'anonymous';
+
+    this.isLoading.set(true);
+    this.isError.set(false);
 
     // Direct passthrough for blobs and data uris
     if (url.startsWith('blob:') || url.startsWith('data:')) {
@@ -65,6 +69,7 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
     // set the src attribute based on the secureOffline and secureAuth flags
     if (this.secureOffline()) {
       const blob = await this.offline.asset(url);
+      if (id !== this.loadId) return;
       if (blob) {
         this.objectUrl = URL.createObjectURL(blob);
         this.renderer.setAttribute(this.el.nativeElement, 'src', this.objectUrl);
@@ -74,6 +79,7 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
     if (this.secureAuth()) {
       crossorigin = 'use-credentials';
       if (this.authAutoRefreshService.isLoggedIn()) await this.authAutoRefreshService.ensure();
+      if (id !== this.loadId) return;
     }
 
     this.renderer.setAttribute(this.el.nativeElement, 'crossorigin', crossorigin);
@@ -81,28 +87,25 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
   }
 
   private clearMedia() {
+    this.isLoading.set(false);
+    this.isError.set(false);
+
     if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
     this.objectUrl = undefined;
-    
-    if (this.tagName() === 'img') {
-      // Transparent 1x1 pixel gif to clear broken image icons
-      this.renderer.setAttribute(
-        this.el.nativeElement,
-        'src',
-        EMPTY_IMAGE
-      );
-    } else if (this.tagName() === 'audio') {
-      this.renderer.removeAttribute(this.el.nativeElement, 'src');
-    }
+
+    this.renderer.removeAttribute(this.el.nativeElement, 'src');
   }
 
-  @HostListener('canplay', ['$event'])
-  onCanplay(event: Event) {
+  @HostListener('load')
+  @HostListener('canplay')
+  onLoad() {
+    this.isLoading.set(false);
+    this.isError.set(false);
   }
 
-  @HostListener('error', ['$event'])
-  async onError(event: Event) {
-    // set the error src
-    this.clearMedia();
+  @HostListener('error')
+  onError() {
+    this.isLoading.set(false);
+    this.isError.set(true);
   }
 }
