@@ -25,7 +25,6 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
   private readonly isError = signal(false);
 
   private objectUrl?: string;
-  private loadId = 0;
   private stopAutoRefresh?: () => void;
 
   ngOnChanges(changes: SimpleChanges) {
@@ -45,13 +44,11 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
   }
 
   ngOnDestroy(): void {
-    this.loadId++;
     this.clearMedia();
     this.stopAutoRefresh?.();
   }
 
   private async loadMedia() {
-    const id = ++this.loadId;
     const url = this.secureSrc();
     if (!url) return;
 
@@ -69,7 +66,7 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
     // set the src attribute based on the secureOffline and secureAuth flags
     if (this.secureOffline()) {
       const blob = await this.offline.asset(url);
-      if (id !== this.loadId) return;
+      if (url !== this.secureSrc()) return;
       if (blob) {
         this.objectUrl = URL.createObjectURL(blob);
         this.renderer.setAttribute(this.el.nativeElement, 'src', this.objectUrl);
@@ -79,7 +76,7 @@ export class SecureMediaDirective implements OnChanges, OnDestroy {
     if (this.secureAuth()) {
       crossorigin = 'use-credentials';
       if (this.authAutoRefreshService.isLoggedIn()) await this.authAutoRefreshService.ensure();
-      if (id !== this.loadId) return;
+      if (url !== this.secureSrc()) return;
     }
 
     this.renderer.setAttribute(this.el.nativeElement, 'crossorigin', crossorigin);

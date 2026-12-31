@@ -9,9 +9,10 @@ import { OfflineService } from '../services/offline.service';
 export class AudioPlayerService {
   private authAutoRefreshService = inject(AuthAutoRefreshService);
   private offline = inject(OfflineService);
-  private objectUrl?: string;
 
   private audio = new Audio();
+  private audioObjectUrl?: string;
+  private artworkObjectUrl?: string;
 
   // Signals for Queue
   queue = signal<AudioTrack[]>([]);
@@ -177,11 +178,12 @@ export class AudioPlayerService {
 
     // retry for a secure token if it isn't refreshed and is not offline
     if (!blob && this.authAutoRefreshService.isLoggedIn()) await this.authAutoRefreshService.ensure();
+    if (this.currentTrack() !== track) return;
 
-    if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
-    this.objectUrl = blob ? URL.createObjectURL(blob) : undefined;
+    if (this.audioObjectUrl) URL.revokeObjectURL(this.audioObjectUrl);
+    this.audioObjectUrl = blob ? URL.createObjectURL(blob) : undefined;
     
-    this.audio.src = this.objectUrl ?? url;
+    this.audio.src = this.audioObjectUrl ?? url;
     this.audio.load();
     this.audio.playbackRate = rate;
     this.audio.currentTime = time;
@@ -210,8 +212,8 @@ export class AudioPlayerService {
   }
 
   private clearAudio() {
-    if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
-    this.objectUrl = undefined;
+    if (this.audioObjectUrl) URL.revokeObjectURL(this.audioObjectUrl);
+    this.audioObjectUrl = undefined;
     this.audio.pause();
     this.audio.removeAttribute('src'); // remove src attribute entirely
     this.audio.load(); // reset the element
@@ -221,16 +223,22 @@ export class AudioPlayerService {
   }
 
   // METADATA
-  private loadMetadata(track: AudioTrack) {
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: track?.subtitle ? `${track?.title} - ${track?.subtitle}` : track?.title,
-        artist: track?.artists?.join(", "),
-        artwork: [
-          { src: track.coverImageSrc!, sizes: '512x512', type: 'image/png' },
-        ]
-      });
-    }
+  private async loadMetadata(track: AudioTrack) {
+    if (!('mediaSession' in navigator)) return;
+
+    const url = track.coverImageSrc;
+    const blob = url ? await this.offline.asset(url) : undefined;
+    if (this.currentTrack() !== track) return;
+
+    if (this.artworkObjectUrl) URL.revokeObjectURL(this.artworkObjectUrl);
+    this.artworkObjectUrl = blob ? URL.createObjectURL(blob) : undefined;
+    const src = this.artworkObjectUrl ?? url;
+
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.subtitle ? `${track.title} - ${track.subtitle}` : track.title,
+      artist: track.artists?.join(', '),
+      artwork: src ? [{ src }] : [],
+    });
   }
   private updatePositionMetadata(duration: number, playbackRate: number, currentTime: number) {
     if (
@@ -251,6 +259,9 @@ export class AudioPlayerService {
     }
   }
   private clearMetadata() {
+    if (this.artworkObjectUrl) URL.revokeObjectURL(this.artworkObjectUrl);
+    this.artworkObjectUrl = undefined;
+
     if ('mediaSession' in navigator) {
       navigator.mediaSession.metadata = null;
       navigator.mediaSession.playbackState = 'none';
